@@ -179,3 +179,22 @@ func TestRequestEnd2End(t *testing.T) {
 	response, _ := client.Do(request)
 	assert.Equal(t, "200 OK", response.Status)
 }
+
+func TestWithContentDigest(t *testing.T) {
+	t.Run("should set the sha-256 digest of the payload", func(t *testing.T) {
+		req, err := NewPostBuilder(validHost).WithPayload(map[string]string{"a": "b"}).WithContentDigest().Build(context.Background())
+		assert.NoError(t, err)
+		// sha256 of {"a":"b"}
+		assert.Equal(t, "sha-256=:20p+yxFLxmxiOgbE/2/o2qL0nMJw6796H4HiKrBhyDc=:", req.Header.Get("Content-Digest"))
+	})
+	t.Run("should not set the digest when not requested", func(t *testing.T) {
+		req, err := NewPostBuilder(validHost).WithPayload(map[string]string{"a": "b"}).Build(context.Background())
+		assert.NoError(t, err)
+		assert.Empty(t, req.Header.Get("Content-Digest"))
+	})
+	t.Run("should not set the digest without payload", func(t *testing.T) {
+		req, err := NewGetBuilder(validHost).WithContentDigest().Build(context.Background())
+		assert.NoError(t, err)
+		assert.Empty(t, req.Header.Get("Content-Digest"))
+	})
+}

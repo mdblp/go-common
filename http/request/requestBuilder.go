@@ -3,6 +3,8 @@ package request
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -31,6 +33,8 @@ type RequestBuilder struct {
 	method       string
 	token        string
 	payload      interface{}
+
+	contentDigest bool
 }
 
 func NewBuilder(host string, method string) *RequestBuilder {
@@ -122,6 +126,13 @@ func (b *RequestBuilder) WithQueryParamArray(tableName string, values []string) 
 	return b
 }
 
+// WithContentDigest adds a "Content-Digest" header (sha-256 of the serialized payload) in the request.
+// It has no effect if there is no payload.
+func (b *RequestBuilder) WithContentDigest() *RequestBuilder {
+	b.contentDigest = true
+	return b
+}
+
 // Build instantiates the http.request based on the parameters provided to the builder previously
 func (b *RequestBuilder) Build(ctx context.Context) (*http.Request, error) {
 	var err error
@@ -129,18 +140,22 @@ func (b *RequestBuilder) Build(ctx context.Context) (*http.Request, error) {
 		return nil, RequestBuilderError(b.errorMessage)
 	}
 	var req *http.Request
+	var body []byte
 	if b.payload != nil {
-		body, err := json.Marshal(b.payload)
+		body, err = json.Marshal(b.payload)
 		if err != nil {
 			return nil, RequestBuilderError(err.Error())
 		}
 		req, err = http.NewRequestWithContext(ctx, b.method, b.baseUrl.String(), bytes.NewBuffer(body))
 	} else {
-
 		req, err = http.NewRequestWithContext(ctx, b.method, b.baseUrl.String(), nil)
 	}
 	if err != nil {
 		return nil, RequestBuilderError(err.Error())
+	}
+	if b.contentDigest && body != nil {
+		sum := sha256.Sum256(body)
+		req.Header.Set("Content-Digest", "sha-256=:"+base64.StdEncoding.EncodeToString(sum[:])+":")
 	}
 	if b.token != "" {
 		setAuthHeader(req, b.token)
