@@ -2,6 +2,10 @@
 
 Go-Common is the library of common functions for Tidepool's Go-based applications
 
+## 2.3.0 - 2025-09-19
+### Changed
+- Remove reference to shoreline and upgrade auth0 dependencies
+
 ## 2.2.0 - 2025-09-19
 ### Changed
 - Copy package version from client to the root of  the repo (and mark the old one as deprecated)
