@@ -11,15 +11,14 @@ import (
 	"strings"
 	"time"
 
-	jwtmiddleware "github.com/auth0/go-jwt-middleware/v2"
-	"github.com/auth0/go-jwt-middleware/v2/jwks"
-	"github.com/auth0/go-jwt-middleware/v2/validator"
-	"github.com/mdblp/shoreline/token"
+	jwtmiddleware "github.com/auth0/go-jwt-middleware/v3"
+	"github.com/auth0/go-jwt-middleware/v3/jwks"
+	"github.com/auth0/go-jwt-middleware/v3/validator"
 )
 
 // ClientInterface interface that we will implement and mock
 type ClientInterface interface {
-	Authenticate(req *http.Request) *token.TokenData
+	Authenticate(req *http.Request) *TokenData
 }
 
 // Client holds the state of the Auth Client
@@ -35,27 +34,52 @@ type CustomClaims struct {
 	IsServer bool     `json:"isServer"`
 }
 
-// Nothing to validate for tidewhisperer, roles do not matter
-// TODO: should we check that the email is verified? info should be in the token
-func (c CustomClaims) Validate(ctx context.Context) error {
+func (c CustomClaims) Validate(_ context.Context) error {
 	return nil
 }
 
-// WithCustomCa is a Provider Option for our jwks CachingProvider
-// It is used to specify a local CA cert, usefull when using a local OAuth server which use a self-signed cert
-func WithCustomCA(pem string) jwks.ProviderOption {
+// defaultKeyFuncProvider provides a JWKS key function with optional custom CA.
+// It gets the keys from the AUTH0_URL (issuer) environment variable.
+// If SSL_CUSTOM_CA_KEY is set, it uses that CA for HTTPS requests.
+func defaultKeyFuncProvider() func(context.Context) (interface{}, error) {
+	issuerURL, err := url.Parse(os.Getenv("AUTH0_URL") + "/")
+	if err != nil {
+		panic(err)
+	}
+	if os.Getenv("SSL_CUSTOM_CA_KEY") != "" {
+		log.Print("Using a custom Root CA: ", os.Getenv("SSL_CUSTOM_CA_KEY"))
+		customClient := customHttpsClient(os.Getenv("SSL_CUSTOM_CA_KEY"))
+		provider, err := jwks.NewCachingProvider(
+			jwks.WithIssuerURL(issuerURL),
+			jwks.WithCacheTTL(5*time.Minute),
+			jwks.WithCustomClient(customClient),
+		)
+		if err != nil {
+			panic(err)
+		}
+		return provider.KeyFunc
+	}
+	provider, err := jwks.NewCachingProvider(
+		jwks.WithIssuerURL(issuerURL),
+		jwks.WithCacheTTL(5*time.Minute),
+	)
+	if err != nil {
+		panic(err)
+	}
+	return provider.KeyFunc
+}
+
+func customHttpsClient(pem string) *http.Client {
+	client := &http.Client{Timeout: 30 * time.Second}
 	certPool := x509.NewCertPool()
 	certPool.AppendCertsFromPEM([]byte(pem))
 
-	tr := &http.Transport{
+	client.Transport = &http.Transport{
 		TLSClientConfig: &tls.Config{
 			RootCAs: certPool,
 		},
 	}
-
-	return func(p *jwks.Provider) {
-		p.Client.Transport = tr
-	}
+	return client
 }
 
 func setupAuth0() *validator.Validator {
@@ -69,21 +93,15 @@ func setupAuth0() *validator.Validator {
 	if err != nil {
 		log.Fatalf("Failed to parse the issuer url: %v", err)
 	}
-	keyProvider := jwks.NewCachingProvider(issuerURL, 5*time.Minute)
-	// Use a custom CA cert if it's provided
-	if os.Getenv("SSL_CUSTOM_CA_KEY") != "" {
-		keyProvider = jwks.NewCachingProvider(issuerURL, 5*time.Minute, WithCustomCA(os.Getenv("SSL_CUSTOM_CA_KEY")))
-	}
+
 	jwtValidator, err := validator.New(
-		keyProvider.KeyFunc,
-		validator.RS256,
-		issuerURL.String(),
-		targetAudience,
-		validator.WithCustomClaims(
-			func() validator.CustomClaims {
-				return &CustomClaims{}
-			},
-		),
+		validator.WithKeyFunc(defaultKeyFuncProvider()),
+		validator.WithAlgorithm(validator.RS256),
+		validator.WithIssuer(issuerURL.String()),
+		validator.WithAudiences(targetAudience),
+		validator.WithCustomClaims(func() *CustomClaims {
+			return &CustomClaims{}
+		}),
 		validator.WithAllowedClockSkew(time.Minute),
 	)
 	if err != nil {
@@ -96,18 +114,18 @@ func setupAuth0() *validator.Validator {
 // NewClient creates a new Auth Client
 func NewClient(authSecret string) (*Client, error) {
 
-	validator := setupAuth0()
+	v := setupAuth0()
 
 	return &Client{
 		authSecret:     authSecret,
-		tokenValidator: validator,
+		tokenValidator: v,
 	}, nil
 }
 
 // Authenticate the incomming request using either the x-tidepool-session token or the authorization Bearer token provided by OAuth
-func (client *Client) Authenticate(req *http.Request) *token.TokenData {
-	if sessionToken := req.Header.Get("x-tidepool-session-token"); sessionToken != "" {
-		tokenData, err := token.UnpackSessionTokenAndVerify(sessionToken, client.authSecret)
+func (client *Client) Authenticate(req *http.Request) *TokenData {
+	if sessionToken := req.Header.Get(TP_SESSION_TOKEN); sessionToken != "" {
+		tokenData, err := unpackSessionTokenAndVerify(sessionToken, client.authSecret)
 		//More validations?
 		if err != nil {
 			log.Print("Error decoding tidepool session token")
@@ -121,7 +139,7 @@ func (client *Client) Authenticate(req *http.Request) *token.TokenData {
 	if rawToken, err := jwtmiddleware.AuthHeaderTokenExtractor(req); err != nil {
 		log.Print("Error decoding bearer token")
 		return nil
-	} else if t, err := client.tokenValidator.ValidateToken(req.Context(), rawToken); err != nil {
+	} else if t, err := client.tokenValidator.ValidateToken(req.Context(), rawToken.Token); err != nil {
 		log.Print("Error decoding bearer token")
 		return nil
 	} else {
@@ -129,5 +147,5 @@ func (client *Client) Authenticate(req *http.Request) *token.TokenData {
 	}
 	uid := strings.Split(parsedToken.RegisteredClaims.Subject, "|")[1]
 	customClaims := parsedToken.CustomClaims.(*CustomClaims)
-	return &token.TokenData{UserId: uid, IsServer: customClaims.IsServer, Role: customClaims.Roles[0]}
+	return &TokenData{UserId: uid, IsServer: customClaims.IsServer, Role: customClaims.Roles[0]}
 }
